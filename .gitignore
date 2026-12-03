@@ -1,0 +1,32 @@
+# ---- secrets ----
+.env
+.env.local
+*.key
+*.pem
+
+# ---- python ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ---- node ----
+node_modules/
+dist/
+build/
+
+# ---- data & logs ----
+*.log
+*.db
+*.sqlite3
+data/samples/
+
+# ---- editors & os ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
