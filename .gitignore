@@ -24,6 +24,7 @@ build/
 *.db
 *.sqlite3
 data/samples/
+samples/out/
 
 # ---- editors & os ----
 .vscode/

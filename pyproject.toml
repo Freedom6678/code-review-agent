@@ -1,0 +1,32 @@
+[project]
+name = "code-review-agent"
+version = "0.1.0"
+description = "把多个静态分析器的告警收敛成一份人愿意看的清单"
+requires-python = ">=3.14"
+dependencies = [
+    "pydantic>=2.0",
+]
+
+# ---------------------------------------------------------------------------
+# ruff 的规则集必须显式声明，不能用默认值。
+#
+# 原因（阶段 0 实测）：ruff 的默认规则集不含 S105（硬编码密码）
+# 和 S602（subprocess shell=True），而这两个恰好是安全类里最值钱的。
+# 用默认值 = 项目从第一天起就漏掉最该发现的问题。
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 88
+target-version = "py314"
+exclude = [".venv", "samples/out", "__pycache__"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle 错误
+    "W",   # pycodestyle 警告
+    "F",   # pyflakes（未定义名、未使用变量）
+    "B",   # flake8-bugbear（可变默认参数等经典坑）
+    "S",   # flake8-bandit（安全）
+    "SIM", # flake8-simplify
+    "PL",  # pylint
+    "C90", # mccabe 圈复杂度
+]
