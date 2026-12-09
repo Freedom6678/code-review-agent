@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 
 def make_finding_id(tool: str, file: str, line: int, rule_id: str) -> str:
@@ -55,6 +55,8 @@ class Finding(BaseModel):
     message: str
     url: str | None = None
     code_snippet: str | None = None
+    # 去重时被合并进来的其他告警的 id
+    merged_from: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _fill_id(self) -> Finding:

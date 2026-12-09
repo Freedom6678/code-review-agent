@@ -1,7 +1,6 @@
 """命令行入口。
 
-阶段 1 只有 ruff。阶段 2 之后 ANALYZERS 里会多出 bandit / pylint / semgrep，
-但这段代码不需要改。
+流程：发现分析器 → 并行执行 → 去重 → 输出。
 """
 
 from __future__ import annotations
@@ -11,10 +10,11 @@ import json
 import sys
 from pathlib import Path
 
-from app.analyzers.ruff_tool import RuffAnalyzer
+from app.analyzers.base import Analyzer
+from app.analyzers.registry import discover
 from app.models import Finding
-
-ANALYZERS = [RuffAnalyzer()]
+from app.pipeline.analyze import RunResult, run_all
+from app.pipeline.dedupe import dedupe
 
 
 def render_table(findings: list[Finding]) -> None:
@@ -22,9 +22,12 @@ def render_table(findings: list[Finding]) -> None:
         print("没有发现问题。")
         return
 
-    rows = [
-        (f.tool, f"{f.file}:{f.line}", f.rule_id, f.message) for f in findings
-    ]
+    rows = []
+    for f in findings:
+        rule = f.rule_id if len(f.rule_id) <= 24 else f.rule_id[:21] + "..."
+        extra = f"  (+{len(f.merged_from)} 合并)" if f.merged_from else ""
+        rows.append((f.tool, f"{f.file}:{f.line}", rule, f.message + extra))
+
     w_tool = max(len(r[0]) for r in rows)
     w_loc = max(len(r[1]) for r in rows)
     w_rule = max(len(r[2]) for r in rows)
@@ -32,8 +35,28 @@ def render_table(findings: list[Finding]) -> None:
     for tool, loc, rule, msg in rows:
         print(f"{tool:<{w_tool}}  {loc:<{w_loc}}  {rule:<{w_rule}}  {msg}")
 
-    tools = sorted({f.tool for f in findings})
-    print(f"\n共 {len(findings)} 条，来自 {len(tools)} 个工具：{', '.join(tools)}")
+
+def render_stats(result: RunResult, dedupe_stats: dict) -> None:
+    print("", file=sys.stderr)
+    for stat in result.stats:
+        if stat.error:
+            print(f"  [{stat.tool}] 失败：{stat.error}", file=sys.stderr)
+        else:
+            print(f"  [{stat.tool}] {stat.count} 条  {stat.seconds:.2f}s", file=sys.stderr)
+
+    serial = sum(s.seconds for s in result.stats)
+    print(
+        f"  并行总耗时 {result.wall_seconds:.2f}s"
+        f"（串行相加 {serial:.2f}s，省 {serial - result.wall_seconds:.2f}s）",
+        file=sys.stderr,
+    )
+    print(
+        f"  去重：{dedupe_stats['before']} → {dedupe_stats['after']}"
+        f"（完全重复 {dedupe_stats['exact_removed']}，"
+        f"跨工具合并 {dedupe_stats['merged_groups']} 组 "
+        f"/ {dedupe_stats['absorbed']} 条）",
+        file=sys.stderr,
+    )
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -42,22 +65,43 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(f"路径不存在：{root}", file=sys.stderr)
         return 2
 
-    all_findings: list[Finding] = []
-    for analyzer in ANALYZERS:
-        if not analyzer.available():
-            print(f"[跳过] {analyzer.name} 未安装", file=sys.stderr)
-            continue
-        found = analyzer.run(root)
-        all_findings.extend(found)
-        print(f"[{analyzer.name}] {len(found)} 条", file=sys.stderr)
+    analyzers: list[Analyzer] = discover()
+    if args.tool:
+        wanted = {t.strip() for t in args.tool.split(",") if t.strip()}
+        analyzers = [a for a in analyzers if a.name in wanted]
 
-    all_findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+    usable = []
+    for analyzer in analyzers:
+        if analyzer.available():
+            usable.append(analyzer)
+        else:
+            print(f"[跳过] {analyzer.name} 未安装", file=sys.stderr)
+
+    if not usable:
+        print("没有可用的分析器。", file=sys.stderr)
+        return 2
+
+    result = run_all(usable, root)
+    findings = result.findings
+    stats = {"before": len(findings), "after": len(findings),
+             "exact_removed": 0, "merged_groups": 0, "absorbed": 0}
+
+    if not args.no_dedupe:
+        findings, stats = dedupe(findings)
+    else:
+        stats["before"] = len(findings)
+        stats["after"] = len(findings)
+        findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+
+    render_stats(result, stats)
 
     if args.json:
-        payload = [f.model_dump() for f in all_findings]
+        payload = [f.model_dump() for f in findings]
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        render_table(all_findings)
+        print("")
+        render_table(findings)
+        print(f"\n共 {len(findings)} 条")
 
     return 0
 
@@ -71,9 +115,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = sub.add_parser("scan", help="扫描一个目录")
     scan.add_argument("path", nargs="?", default=".", help="要扫描的目录，默认当前目录")
-    scan.add_argument(
-        "--json", action="store_true", help="输出归一化后的 JSON 而不是表格"
-    )
+    scan.add_argument("--json", action="store_true", help="输出 JSON 而不是表格")
+    scan.add_argument("--tool", help="只用指定工具，逗号分隔，如 ruff,bandit")
+    scan.add_argument("--no-dedupe", action="store_true", help="跳过去重，看原始结果")
     scan.set_defaults(func=cmd_scan)
 
     return parser

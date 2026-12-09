@@ -25,6 +25,7 @@ build/
 *.sqlite3
 data/samples/
 samples/out/
+wheels/
 
 # ---- editors & os ----
 .vscode/
