@@ -70,6 +70,8 @@ class SemgrepAnalyzer(Analyzer):
             "--quiet",
             "--metrics=off",
             "--disable-version-check",
+            # 同 ruff：不要让 .gitignore 决定扫不扫，用户指哪扫哪
+            "--no-git-ignore",
             str(root),
         ]
         proc = subprocess.run(

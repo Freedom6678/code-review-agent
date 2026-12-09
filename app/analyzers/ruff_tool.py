@@ -47,6 +47,11 @@ class RuffAnalyzer(Analyzer):
             "--output-format",
             "json",
             "--no-cache",
+            # 默认情况下 ruff 会跳过 .gitignore 里列出的路径。
+            # 用户明确指定要扫某个目录时，那个目录在不在 .gitignore 里
+            # 不应该影响结果 —— 否则扫 .venv/、build/、生成目录时
+            # 会静默返回 0 条，看起来像"这代码很干净"。
+            "--no-respect-gitignore",
         ]
         proc = subprocess.run(
             cmd,

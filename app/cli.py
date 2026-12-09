@@ -86,6 +86,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
     stats = {"before": len(findings), "after": len(findings),
              "exact_removed": 0, "merged_groups": 0, "absorbed": 0}
 
+    if not findings:
+        print(
+            "提示：所有工具都返回 0 条。先确认路径里有 .py 文件，"
+            "再确认这个目录没有被 .gitignore 排除 —— 被排除时工具会"
+            "静默跳过全部文件，看起来像\u300c代码很干净\u300d。",
+            file=sys.stderr,
+        )
+
     if not args.no_dedupe:
         findings, stats = dedupe(findings)
     else:
