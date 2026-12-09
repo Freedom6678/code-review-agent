@@ -48,6 +48,8 @@ _RULE_FAMILIES: dict[str, str] = {
     "C0301": "line-too-long",
     "B006": "mutable-default",
     "W0102": "mutable-default",
+    "S101": "assert-used",
+    "B101": "assert-used",
     "F401": "unused-import",
     "W0611": "unused-import",
     "F841": "unused-variable",

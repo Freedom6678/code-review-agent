@@ -59,7 +59,7 @@ def table(title: str, rows: list[dict], key: str) -> list[str]:
     for r in rows:
         groups[r[key]].append(r)
 
-    out = [f"### {title}", "", "| | 标注数 | 真 | 假 | 不确定 | 精确率 |", "|---|---|---|---|---|---|"]
+    out = [f"### {title}", "", "| | 标注数 | 真 | 假 | 不确定 | 有效告警率 |", "|---|---|---|---|---|---|"]
     for name in sorted(groups, key=lambda k: -len(groups[k])):
         g = groups[name]
         t, f, u = precision(g)
@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         f"样本总数 {len(rows)} 条，其中已判定 {len(labeled)} 条，"
         f"无法判定 {skipped} 条（不计入分母）。",
         "",
-        f"**总体精确率：{fmt_p(t, f)}**（{t} 真 / {f} 假）",
+        f"**总体有效告警率：{fmt_p(t, f)}**（{t} 条值得看 / {f} 条不该出现）",
         "",
     ]
     lines += table("按工具", labeled, "tool")
@@ -102,6 +102,24 @@ def main(argv: list[str] | None = None) -> int:
     # 误报最多的规则码：直接告诉下一步该优化什么
     false_rows = [r for r in labeled if r["_label"] == "false"]
     if false_rows:
+        wrong = [r for r in false_rows if "判错" in (r.get("note") or "")]
+        useless = [r for r in false_rows if "无用" in (r.get("note") or "")]
+        unmarked = [r for r in false_rows
+                    if "判错" not in (r.get("note") or "")
+                    and "无用" not in (r.get("note") or "")]
+        lines += [
+            "### 「假」的构成",
+            "",
+            "这两类要用完全不同的手段修，别混在一起看。",
+            "",
+            "| 类型 | 条数 | 该靠什么修 |",
+            "|---|---|---|",
+            f"| 判错（工具理解错了） | {len(wrong)} | 更好的上下文与语义理解 |",
+            f"| 无用（说对了但不值得改） | {len(useless)} | 规则与场景过滤 |",
+            f"| 未标注原因 | {len(unmarked)} | — |",
+            "",
+        ]
+
         counter = Counter(f'{r["tool"]}/{r["rule"]}' for r in false_rows)
         lines += ["### 误报最多的规则", "", "| 规则 | 误报条数 |", "|---|---|"]
         for name, count in counter.most_common(10):
