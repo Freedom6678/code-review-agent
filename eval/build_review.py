@@ -174,7 +174,11 @@ function label(v) {
   const d = DATA[idx];
   state[d.id] = v;
   const note = document.getElementById("note");
-  if (note) state[d.id + "_note"] = note.value;
+  if (v === "真" || v === "不确定") {
+    state[d.id + "_note"] = "";
+  } else if (note) {
+    state[d.id + "_note"] = note.value;
+  }
   save();
   advance();
   render();
