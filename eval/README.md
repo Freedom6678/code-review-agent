@@ -78,6 +78,23 @@ python -m eval.export --root ..\某个库 --root ..\另一个库 --limit 120
 标 120 条大概 3 小时。建议分两次做，一次 60 条，
 标到后面会疲劳，判断会飘。
 
+### 复核 AI 预标注（当前 120 条的状态）
+
+`labels.csv` 里 120 条由 AI 预标注（真 20 / 假 100，判错 50 / 无用 50），
+逐条理由在 `ai_labels.md`。
+
+```powershell
+python -m eval.build_review
+```
+
+打开 `eval/review.html`，卡片顶部会显示「AI 预标注：假（判错）· 理由」：
+- 按 **Enter** 同意 AI 标注
+- 按 **1 / 2 / 3** 改判（真 / 假 / 不确定）
+- 右上角「导出 labels.csv」覆盖 `eval/labels.csv`，未复核的条目导出时沿用 AI 标注
+- 页面顶部「已复核 X / 120」只统计你亲手点过的
+
+复核完再跑 `python -m eval.metrics`，记下自己改了几条 —— 这个数字面试时要用。
+
 ### 第 4 步：算指标
 
 ```powershell

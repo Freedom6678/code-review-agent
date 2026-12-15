@@ -1,9 +1,13 @@
-"""生成一个网页版标注工具：eval/review.html
+"""生成一个网页版标注/复核工具：eval/review.html
 
 为什么不用 Excel：
 Excel 里只有一行代码，判断"这到底是不是真问题"需要看上下文。
 这个页面把每条告警前后各 8 行都带出来，目标行高亮，
 按 1/2/3 就能标，标完导出 CSV。
+
+如果 labels.csv 里已有 AI 预标注（label/note），页面会把它显示出来，
+按 Enter 表示同意、1/2/3 表示改判；只有人工点过的才算「已复核」。
+复核记录存在浏览器 localStorage 里，导出会带上未复核条的 AI 标注。
 
 用法：
     python -m eval.build_review
@@ -48,6 +52,9 @@ _TEMPLATE = """<!doctype html>
   .tag.tool { background: #eef7ee; color: #2e7d32; }
   .loc { font-family: ui-monospace, Consolas, monospace; font-size: 13px; opacity: .7; }
   .msg { font-size: 15px; margin: 6px 0 14px; }
+  .ai { font-size: 13px; background: #eef2ff; color: #3b4a8c; border-radius: 8px;
+        padding: 6px 10px; margin-bottom: 10px; }
+  @media (prefers-color-scheme: dark) { .ai { background: #232a42; color: #b9c6ff; } }
   pre { margin: 0; padding: 14px 16px; background: #f2f4f7; border-radius: 8px; overflow-x: auto;
         font: 13px/1.55 ui-monospace, Consolas, monospace; }
   .ln { color: #98a0ad; user-select: none; display: inline-block; width: 3em; text-align: right; margin-right: 12px; }
@@ -79,7 +86,7 @@ _TEMPLATE = """<!doctype html>
   <div class="bar"><i id="prog"></i></div>
   <div id="card"></div>
   <p class="hint">
-    快捷键：<b>1</b> 真 · <b>2</b> 假 · <b>3</b> 不确定 · <b>S</b> 跳过 ·
+    快捷键：<b>1</b> 真 · <b>2</b> 假 · <b>3</b> 不确定 · <b>Enter</b> 同意 AI 标注 ·
     <b>←</b> 上一条 · <b>→</b> 下一条。填完点右上角导出。
   </p>
 </div>
@@ -95,6 +102,13 @@ function esc(s) {
 
 function save() { localStorage.setItem(KEY, JSON.stringify(state)); }
 
+function effLabel(d) { return state[d.id] || d.label || ""; }
+function effNote(d) {
+  const k = d.id + "_note";
+  return (k in state) ? state[k] : (d.note || "");
+}
+function reviewedCount() { return DATA.filter(d => state[d.id]).length; }
+
 function firstUnlabeled() {
   const i = DATA.findIndex(d => !state[d.id]);
   return i < 0 ? DATA.length - 1 : i;
@@ -102,19 +116,20 @@ function firstUnlabeled() {
 
 function render() {
   const card = document.getElementById("card");
-  const labeled = DATA.filter(d => state[d.id]).length;
-  document.getElementById("counter").textContent = labeled + " / " + DATA.length;
+  const labeled = reviewedCount();
+  document.getElementById("counter").textContent = "已复核 " + labeled + " / " + DATA.length;
   document.getElementById("prog").style.width = (labeled / DATA.length * 100) + "%";
 
   if (labeled === DATA.length) {
-    card.innerHTML = '<div class="card done"><h2>全部标完了</h2>' +
+    card.innerHTML = '<div class="card done"><h2>全部复核完了</h2>' +
       '<p>点右上角「导出 labels.csv」，覆盖 eval/labels.csv，' +
       '然后运行 <code>python -m eval.metrics</code>。</p></div>';
     return;
   }
 
   const d = DATA[idx];
-  const cur = state[d.id] || "";
+  const cur = effLabel(d);
+  const ai = d.label ? (d.label + (d.note ? "（" + d.note + "）" : "")) : "无";
   const body = d.lines.map(l =>
     l.hit ? `<span class="hit"><span class="ln">${l.n}</span>${esc(l.t)}</span>`
           : `<span class="ln">${l.n}</span>${esc(l.t)}`
@@ -128,33 +143,50 @@ function render() {
         <span class="loc">${esc(d.file)}:${d.line}</span>
         <span class="loc">第 ${idx + 1} 条 / 共 ${DATA.length} 条</span>
       </div>
+      <div class="ai">AI 预标注：<b>${esc(ai)}</b>${d.reason ? " · " + esc(d.reason) : ""}</div>
       <div class="msg">${esc(d.message)}</div>
       <pre>${body}</pre>
       <div class="actions">
         <button class="true"  data-v="真"   ${cur === "真" ? "disabled" : ""}>1  真问题</button>
         <button class="false" data-v="假"   ${cur === "假" ? "disabled" : ""}>2  误报</button>
         <button class="unc"   data-v="不确定" ${cur === "不确定" ? "disabled" : ""}>3  判断不了</button>
-        <input type="text" id="note" placeholder="备注（可选）" value="${esc(d.note || "")}">
+        <button id="agree" ${state[d.id] ? "disabled" : ""}>Enter  同意 AI 标注</button>
+        <input type="text" id="note" placeholder="备注（可选）" value="${esc(effNote(d))}">
       </div>
     </div>`;
 
   card.querySelectorAll("button[data-v]").forEach(b => {
     b.onclick = () => label(b.dataset.v);
   });
+  document.getElementById("agree").onclick = agree;
   document.getElementById("note").oninput = e => {
     state[d.id + "_note"] = e.target.value;
     save();
   };
 }
 
+function advance() {
+  const next = DATA.findIndex((x, i) => i > idx && !state[x.id]);
+  idx = next >= 0 ? next : firstUnlabeled();
+}
+
 function label(v) {
   const d = DATA[idx];
   state[d.id] = v;
   const note = document.getElementById("note");
-  if (note && note.value) state[d.id + "_note"] = note.value;
+  if (note) state[d.id + "_note"] = note.value;
   save();
-  const next = DATA.findIndex((x, i) => i > idx && !state[x.id]);
-  idx = next >= 0 ? next : firstUnlabeled();
+  advance();
+  render();
+}
+
+function agree() {
+  const d = DATA[idx];
+  if (!d.label) return;
+  state[d.id] = d.label;
+  state[d.id + "_note"] = d.note || "";
+  save();
+  advance();
   render();
 }
 
@@ -168,6 +200,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "1") label("真");
   else if (e.key === "2") label("假");
   else if (e.key === "3") label("不确定");
+  else if (e.key === "Enter") { e.preventDefault(); agree(); }
   else if (e.key === "ArrowRight") move(1);
   else if (e.key === "ArrowLeft") move(-1);
 });
@@ -177,8 +210,7 @@ document.getElementById("export").onclick = () => {
   const rows = [head];
   for (const d of DATA) {
     rows.push([d.id, d.tool, d.category, d.rule, d.file, d.line,
-               d.message, d.code, state[d.id] || "",
-               state[d.id + "_note"] || ""].map(v => {
+               d.message, d.code, effLabel(d), effNote(d)].map(v => {
       const s = String(v == null ? "" : v);
       return /[",\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     }).join(","));
@@ -191,7 +223,7 @@ document.getElementById("export").onclick = () => {
 };
 
 document.getElementById("reset").onclick = () => {
-  if (!confirm("清空所有标注？此操作不可撤销。")) return;
+  if (!confirm("清空所有复核记录（AI 预标注仍保留）？此操作不可撤销。")) return;
   state = {};
   save();
   idx = 0;
@@ -220,20 +252,39 @@ def read_source(path: Path, lineno: int) -> list[dict]:
     return out
 
 
+def load_reasons(path: Path) -> dict[int, str]:
+    """从 ai_labels.md 的表格里读出每条的理由（按序号）。"""
+    out: dict[int, str] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 7:
+            continue
+        try:
+            idx = int(parts[1])
+        except ValueError:
+            continue
+        out[idx] = parts[6]
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="生成网页标注工具")
     parser.add_argument("--labels", default="eval/labels.csv")
+    parser.add_argument("--ai-labels", default="eval/ai_labels.md")
     parser.add_argument("--corpus", default="eval/corpus/src")
     parser.add_argument("--out", default="eval/review.html")
     args = parser.parse_args(argv)
 
     labels_path = Path(args.labels)
     corpus = Path(args.corpus)
+    reasons = load_reasons(Path(args.ai_labels))
     with labels_path.open(encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.DictReader(fh))
 
     data = []
-    for r in rows:
+    for i, r in enumerate(rows):
         rel = r["file"].replace("/", "\\")
         src = corpus / rel
         data.append({
@@ -245,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
             "line": int(r["line"]),
             "message": r["message"],
             "code": r["code"],
+            "label": r.get("label", ""),
+            "note": r.get("note", ""),
+            "reason": reasons.get(i, ""),
             "lines": read_source(src, int(r["line"])),
         })
 
