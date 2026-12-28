@@ -3,10 +3,17 @@
 用法（在项目根目录）：
     python -m app.triage.run --indices 0,3,5,7,10        # 先试跑 5 条
     python -m app.triage.run --limit 120 --out eval/results.jsonl
+    python -m app.triage.run --no-cache --workers 4       # D4 工程化参数
 
 指标口径：
 - 期望值是 labels.csv 里的 label + note（真 / 假·判错 / 假·无用）。
 - 命中 = verdict 相同；判「假」时还要求 kind 相同。
+
+D4 工程化（2026-12-28）：
+- 规则预过滤：命中 prefilter.py 名单的告警不调 LLM，按 假·无用 记；
+- 本地缓存：同 (模型, prompt 版本, 消息) 复用上次结果；
+- 并发：--workers 个线程同时请求（默认 4）；
+- 预算：--max-calls 限制本轮最多发多少次 HTTP 请求。
 """
 
 from __future__ import annotations
@@ -16,12 +23,21 @@ import csv
 import json
 import os
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from app.triage.client import LLMClient, TriageFormatError, triage_one
+from app.triage.cache import ResponseCache
+from app.triage.client import (
+    CallBudget,
+    LLMClient,
+    TriageResult,
+    triage_one,
+)
+from app.triage.prefilter import make_prefilter_decision, should_prefilter
 from app.triage.prompt import PROMPT_VERSION
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -32,12 +48,36 @@ def read_labels(path: Path) -> list[dict]:
         return list(csv.DictReader(fh))
 
 
-def pick(rows: list[dict], indices: str | None, limit: int) -> list[tuple[int, dict]]:
-    """--indices 优先，否则取前 limit 条。返回 (行号, 行)。"""
+def load_heldout(path: Path) -> set[int]:
+    """读 eval/heldout.txt：每行一个 0-based 行号，支持逗号/空格分隔与 # 注释。"""
+    nums: set[int] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        nums.update(int(x) for x in text.replace(",", " ").split())
+    return nums
+
+
+def pick(
+    rows: list[dict],
+    indices: str | None,
+    limit: int,
+    split: str = "all",
+    heldout: frozenset[int] = frozenset(),
+) -> list[tuple[int, dict]]:
+    """--split 过滤后，--indices 优先，否则取前 limit 条。返回 (行号, 行)。"""
+    if split == "all":
+        allowed = list(range(len(rows)))
+    elif split == "heldout":
+        allowed = [i for i in range(len(rows)) if i in heldout]
+    else:
+        allowed = [i for i in range(len(rows)) if i not in heldout]
+    allowed_set = set(allowed)
     if indices:
         nums = [int(x) for x in indices.split(",") if x.strip()]
-        return [(i, rows[i]) for i in nums]
-    return list(enumerate(rows[:limit]))
+        return [(i, rows[i]) for i in nums if i in allowed_set]
+    return [(i, rows[i]) for i in allowed[:limit]]
 
 
 def matches(decision, label: str, note: str) -> bool | None:
@@ -79,25 +119,72 @@ class Trial:
     verdict_hits: int = 0
     comparable: int = 0
     failures: int = 0
+    prefiltered: int = 0
+    cache_hits: int = 0
+    calls: int = 0
+    workers: int = 1
+    wall_s: float = 0.0
+    price_in: float = 0.0
+    price_out: float = 0.0
 
 
-def process(client: LLMClient, idx: int, row: dict, trial: Trial) -> None:
-    """跑一条样本，打印结果并记账。"""
-    alert = {
-        "file": row["file"],
-        "tool": row["tool"],
-        "rule": row["rule"],
-        "line": row["line"],
-        "message": row["message"],
-    }
+@dataclass
+class Outcome:
+    idx: int
+    row: dict
+    res: TriageResult | None = None
+    prefiltered: bool = False
+    error: str | None = None
+
+
+@dataclass
+class Runner:
+    client: LLMClient
+    root: Path
+    radius: int = 12
+    cache: ResponseCache | None = None
+    use_prefilter: bool = True
+
+    def run(self, idx: int, row: dict) -> Outcome:
+        alert = {
+            "file": row["file"],
+            "tool": row["tool"],
+            "rule": row["rule"],
+            "line": row["line"],
+            "message": row["message"],
+        }
+        try:
+            if self.use_prefilter and should_prefilter(row["tool"], row["rule"]):
+                res = TriageResult(
+                    decision=make_prefilter_decision(row["tool"], row["rule"]),
+                    model="prefilter",
+                    latency_s=0.0,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+                return Outcome(idx=idx, row=row, res=res, prefiltered=True)
+            res = triage_one(
+                self.client,
+                root=self.root,
+                alert=alert,
+                radius=self.radius,
+                cache=self.cache,
+            )
+            return Outcome(idx=idx, row=row, res=res)
+        except (RuntimeError, FileNotFoundError) as e:
+            return Outcome(idx=idx, row=row, error=str(e))
+
+
+def report(outcome: Outcome, trial: Trial) -> None:
+    """打印一条结果并记账。"""
+    idx, row = outcome.idx, outcome.row
     print(f"\n样本 #{idx}  {row['tool']}/{row['rule']}  {row['file']}:{row['line']}")
-    try:
-        res = triage_one(client, root=trial.root, alert=alert, radius=trial.radius)
-    except (TriageFormatError, RuntimeError, FileNotFoundError) as e:
+    if outcome.error or outcome.res is None:
         trial.failures += 1
-        print(f"  失败：{e}")
+        print(f"  失败：{outcome.error or '未知错误'}")
         return
 
+    res = outcome.res
     d = res.decision
     label, note = row.get("label", ""), row.get("note", "")
     got = d.verdict + (f"/{d.kind}" if d.verdict == "假" else "")
@@ -109,7 +196,14 @@ def process(client: LLMClient, idx: int, row: dict, trial: Trial) -> None:
         flag = "✓" if m else "✗"
         trial.hits += int(m)
         trial.verdict_hits += int(d.verdict == label.strip())
-    print(f"  期望 {expected_text(label, note)}  模型 {got}  {flag}")
+    tag = ""
+    if outcome.prefiltered:
+        trial.prefiltered += 1
+        tag = "  [预过滤，未调 LLM]"
+    elif res.cache_hit:
+        trial.cache_hits += 1
+        tag = "  [缓存命中]"
+    print(f"  期望 {expected_text(label, note)}  模型 {got}  {flag}{tag}")
     print(f"  理由：{d.reason}")
     if d.fix:
         print(f"  修复：{d.fix}")
@@ -137,6 +231,8 @@ def process(client: LLMClient, idx: int, row: dict, trial: Trial) -> None:
             "latency_s": round(res.latency_s, 2),
             "prompt_tokens": res.prompt_tokens,
             "completion_tokens": res.completion_tokens,
+            "prefiltered": outcome.prefiltered,
+            "cache_hit": res.cache_hit,
         }
     )
 
@@ -160,14 +256,30 @@ def print_summary(trial: Trial) -> None:
         print(f"有效告警率（triage 后）：{mod_rate * 100:.1f}%")
     if trial.failures:
         print(f"失败 {trial.failures} 条")
-    if trial.results:
-        lat = sorted(r["latency_s"] for r in trial.results)
+    print(
+        f"LLM 调用 {trial.calls} 次（并发 {trial.workers}）· "
+        f"预过滤 {trial.prefiltered} 条 · 缓存命中 {trial.cache_hits} 条"
+    )
+    if trial.wall_s:
+        print(f"总耗时 {trial.wall_s:.2f}s")
+
+    live = [r for r in trial.results if r["latency_s"] > 0]
+    if live:
+        lat = sorted(r["latency_s"] for r in live)
         p50 = lat[len(lat) // 2]
         p95 = lat[min(len(lat) - 1, int(len(lat) * 0.95))]
-        print(f"延迟：均值 {sum(lat) / len(lat):.2f}s，P50 {p50:.2f}s，P95 {p95:.2f}s")
-        tp = sum(r["prompt_tokens"] for r in trial.results)
-        cp = sum(r["completion_tokens"] for r in trial.results)
+        mean = sum(lat) / len(lat)
+        print(
+            f"延迟（仅未命中缓存的调用）：均值 {mean:.2f}s，"
+            f"P50 {p50:.2f}s，P95 {p95:.2f}s"
+        )
+    tp = sum(r["prompt_tokens"] for r in trial.results)
+    cp = sum(r["completion_tokens"] for r in trial.results)
+    if tp or cp:
         print(f"token：输入 {tp}，输出 {cp}")
+    if trial.price_in or trial.price_out:
+        cost = (tp * trial.price_in + cp * trial.price_out) / 1_000_000
+        print(f"估算费用：¥{cost:.4f}")
 
 
 def write_jsonl(path: Path, results: list[dict]) -> None:
@@ -180,14 +292,51 @@ def write_jsonl(path: Path, results: list[dict]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="对评测样本跑 LLM triage")
     parser.add_argument("--labels", default="eval/labels.csv")
-    parser.add_argument("--corpus-root", default="eval/corpus/src",
-                        help="labels.csv 的 file 列相对这个目录")
+    parser.add_argument(
+        "--corpus-root",
+        default="eval/corpus/src",
+        help="labels.csv 的 file 列相对这个目录",
+    )
     parser.add_argument("--indices", help="按 labels.csv 的 0-based 行号挑，如 0,3,5")
-    parser.add_argument("--limit", type=int, default=5,
-                        help="不带 --indices 时取前 N 条")
+    parser.add_argument(
+        "--limit", type=int, default=5, help="不带 --indices 时取前 N 条"
+    )
     parser.add_argument("--out", help="把结果写成 JSONL（每行一条）")
     parser.add_argument("--model", default=None, help="默认读 .env 的 DEEPSEEK_MODEL")
     parser.add_argument("--radius", type=int, default=12)
+    parser.add_argument("--workers", type=int, default=4, help="并发请求数")
+    parser.add_argument(
+        "--max-calls",
+        type=int,
+        default=None,
+        help="本轮最多发多少次 HTTP 请求（预算上限）",
+    )
+    parser.add_argument("--no-cache", action="store_true", help="关闭本地结果缓存")
+    parser.add_argument("--cache-path", default=".cache/triage_cache.json")
+    parser.add_argument(
+        "--no-prefilter",
+        action="store_true",
+        help="关闭规则预过滤，全部都调 LLM",
+    )
+    parser.add_argument(
+        "--split",
+        choices=("all", "dev", "heldout"),
+        default="all",
+        help="dev=排除 heldout，heldout=只看 heldout",
+    )
+    parser.add_argument("--heldout", default="eval/heldout.txt")
+    parser.add_argument(
+        "--price-in",
+        type=float,
+        default=0.0,
+        help="输入 token 单价（元/百万 token），用于估算费用",
+    )
+    parser.add_argument(
+        "--price-out",
+        type=float,
+        default=0.0,
+        help="输出 token 单价（元/百万 token），用于估算费用",
+    )
     return parser
 
 
@@ -207,14 +356,46 @@ def main(argv: list[str] | None = None) -> int:
         print(f"找不到标注表：{labels_path}", file=sys.stderr)
         return 2
     rows = read_labels(labels_path)
-    chosen = pick(rows, args.indices, args.limit)
+
+    heldout: set[int] = set()
+    if args.split != "all":
+        heldout_path = Path(args.heldout)
+        if not heldout_path.exists():
+            print(f"找不到 heldout 文件：{heldout_path}", file=sys.stderr)
+            return 2
+        heldout = load_heldout(heldout_path)
+
+    chosen = pick(rows, args.indices, args.limit, args.split, heldout)
+    if not chosen:
+        print(f"--split {args.split} 下没有可跑的样本", file=sys.stderr)
+        return 2
 
     print(f"模型 {model} · prompt {PROMPT_VERSION} · 样本 {len(chosen)} 条")
+    cache = None if args.no_cache else ResponseCache(Path(args.cache_path))
+    budget = CallBudget(args.max_calls)
+    trial = Trial(
+        root=Path(args.corpus_root),
+        radius=args.radius,
+        workers=args.workers,
+        price_in=args.price_in,
+        price_out=args.price_out,
+    )
 
-    trial = Trial(root=Path(args.corpus_root), radius=args.radius)
-    with LLMClient(api_key, base_url, model) as client:
-        for idx, row in chosen:
-            process(client, idx, row, trial)
+    t0 = time.perf_counter()
+    with LLMClient(api_key, base_url, model, budget=budget) as client:
+        runner = Runner(
+            client=client,
+            root=trial.root,
+            radius=trial.radius,
+            cache=cache,
+            use_prefilter=not args.no_prefilter,
+        )
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futures = [pool.submit(runner.run, idx, row) for idx, row in chosen]
+            for fut in futures:
+                report(fut.result(), trial)
+    trial.wall_s = time.perf_counter() - t0
+    trial.calls = budget.used
 
     print_summary(trial)
     if args.out and trial.results:
