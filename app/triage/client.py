@@ -98,7 +98,7 @@ class LLMClient:
         messages: list[dict],
         *,
         temperature: float = 0.0,
-        max_tokens: int = 800,
+        max_tokens: int = 2048,
     ) -> tuple[str, dict]:
         """发一次请求。429/5xx/网络错误按指数退避重试，其他 4xx 直接抛。"""
         payload = {
