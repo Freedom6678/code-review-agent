@@ -142,3 +142,25 @@ python -m eval.metrics
 - 标注是我一个人做的，没有第二个人交叉验证，主观性无法排除。
 - 120 条相对全部告警是抽样，比例有置信区间，不是精确值。
 - 只覆盖 Python，其他语言的结论不能外推。
+
+## 阶段 4：LLM triage（进行中，2026-12-28）
+
+### 试跑 v1（5 条样本，只看格式与口径，不外推）
+
+```powershell
+python -m app.triage.run --indices 0,3,5,7,10 --out eval/triage_trial5.jsonl
+```
+
+- 模型 `deepseek-flash`，prompt 版本 `v1`（`app/triage/prompt.py`）
+- 输入：告警信息 + 所在 def/class 行 + 前后 12 行上下文（`app/triage/context.py`）
+- 输出：`verdict`（真/假/不确定）+ `kind`（判错/无用）+ `reason` + `fix`
+- 5 条结果：完整命中 3/5（真假 + 原因），仅真假命中 4/5；
+  平均约 1.9s/条，输入约 810 token/条
+
+两个不一致，都是下一轮 prompt 要处理的：
+1. `#7 bandit/B101`（benchmarks 脚本）：标注是 假·判错，模型判 假·无用 ——
+   真假判对了，只是把「测试自检断言不该报」归到了无用。
+2. `#10 bandit/B310`（jsonschema/validators.py:113）：标注是 真，模型判 假·无用 ——
+   理由是作者已 `# noqa: S310` 且这是废弃的兼容路径。
+   这个点本身有争议（兼容路径上的风险算不算真），要人工裁。
+
