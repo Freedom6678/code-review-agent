@@ -3,7 +3,7 @@
 把 ruff / bandit / pylint / semgrep 跑出来的告警，用 LLM 逐条判断「这条到底该不该看」，
 输出带理由与修复建议的审查报告。
 
-> 在线演示：部署到魔搭创空间后补链接（输入一个 GitHub 仓库地址即可，30–90 秒出结果）
+> 在线演示：<https://www.modelscope.cn/studios/freedom6678/code-review-agent>（输入一个 GitHub 仓库地址即可，30–90 秒出结果）
 
 ## 为什么做这个
 
@@ -102,13 +102,14 @@ docker run -p 7860:7860 -e DEEPSEEK_API_KEY=你的key code-review-agent
 
 ## 部署（魔搭创空间，国内免费直连）
 
-项目自带 `Dockerfile` 与 `ms_deploy.json`（Docker 类型、免费 CPU 2vCPU/16GB、端口 7860），
-可以直接部署到魔搭创空间（ModelScope Studio）：
+项目自带 `Dockerfile` 与 `ms_deploy.json`（Docker 类型、免费 CPU 2vCPU/8GB、端口 7860），
+可以直接部署到魔搭创空间（ModelScope Studio）。本项目已部署在
+<https://www.modelscope.cn/studios/freedom6678/code-review-agent>，复现步骤如下：
 
 1. 注册 https://www.modelscope.cn（手机号），并按提示完成实名认证
    （Docker 类型创空间仅对实名用户开放）；
 2. 打开 https://www.modelscope.cn/studios/create ，SDK 类型选 **Docker**，可见性选公开，
-   资源配置选免费 CPU（2v CPU / 16G）；
+   资源配置选免费 CPU（2v CPU / 8G）；
 3. 把本仓库推到创空间的 `master` 分支（或在该页面用「导入仓库」选择 GitHub 仓库）；
 4. 在创空间「设置 → 环境变量」里添加 `DEEPSEEK_API_KEY`（保存为 secret）；
    可选添加 `REVIEW_GIT_MIRROR`（例如 `https://ghfast.top/`），云端访问 GitHub 慢时用来加速克隆；
