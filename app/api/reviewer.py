@@ -68,6 +68,8 @@ def _git(args: list[str], *, cwd: Path | None = None, timeout: float = 30.0):
 
 
 def _clone(url: str, dest: Path, settings: Settings) -> str:
+    if settings.git_mirror:
+        url = f"{settings.git_mirror}{url}"
     proc = _git(
         ["clone", "--depth", "1", "--single-branch", "--no-tags", url, str(dest)],
         timeout=settings.clone_timeout,

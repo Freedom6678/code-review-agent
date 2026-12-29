@@ -48,6 +48,7 @@ class Settings:
     rate_limit: int
     rate_window_s: float
     max_pending_jobs: int
+    git_mirror: str
 
     @classmethod
     def load(cls) -> Settings:
@@ -79,6 +80,7 @@ class Settings:
             rate_limit=_int_env("REVIEW_RATE_LIMIT", 10),
             rate_window_s=_float_env("REVIEW_RATE_WINDOW_S", 600.0),
             max_pending_jobs=_int_env("REVIEW_MAX_PENDING_JOBS", 8),
+            git_mirror=os.environ.get("REVIEW_GIT_MIRROR", "").strip(),
         )
 
 

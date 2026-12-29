@@ -3,7 +3,7 @@
 把 ruff / bandit / pylint / semgrep 跑出来的告警，用 LLM 逐条判断「这条到底该不该看」，
 输出带理由与修复建议的审查报告。
 
-> 在线演示：<https://code-review-agent-xx3v.onrender.com>（输入一个 GitHub 仓库地址即可，30–90 秒出结果；Render 免费实例 15 分钟无请求会休眠，首次打开需等约 1 分钟冷启动）
+> 在线演示：部署到魔搭创空间后补链接（输入一个 GitHub 仓库地址即可，30–90 秒出结果）
 
 ## 为什么做这个
 
@@ -97,19 +97,30 @@ $env:REVIEW_ALLOW_LOCAL="1"
 
 ```powershell
 docker build -t code-review-agent .
-docker run -p 8000:8000 -e DEEPSEEK_API_KEY=你的key code-review-agent
+docker run -p 7860:7860 -e DEEPSEEK_API_KEY=你的key code-review-agent
 ```
 
-## 部署（Render）
+## 部署（魔搭创空间，国内免费直连）
 
-1. 把仓库推到 GitHub；
-2. Render → New → Blueprint，选择本仓库（自动读取 `render.yaml`）；
-3. 在环境变量里填 `DEEPSEEK_API_KEY`（`sync: false`，不要写进仓库）；
-4. 部署完成后访问 `/api/health` 确认分析器与模型正常。
+项目自带 `Dockerfile` 与 `ms_deploy.json`（Docker 类型、免费 CPU 2vCPU/16GB、端口 7860），
+可以直接部署到魔搭创空间（ModelScope Studio）：
 
-线上冒烟（2026-12）：服务已部署在 Render 免费实例，提交 `https://github.com/psf/requests`
-可完成 克隆 → 四工具分析 → LLM triage → 返回结果 全流程；免费实例 15 分钟无请求会休眠，
-首次请求需等约 1 分钟冷启动。
+1. 注册 https://www.modelscope.cn（手机号），并按提示完成实名认证
+   （Docker 类型创空间仅对实名用户开放）；
+2. 打开 https://www.modelscope.cn/studios/create ，SDK 类型选 **Docker**，可见性选公开，
+   资源配置选免费 CPU（2v CPU / 16G）；
+3. 把本仓库推到创空间的 `master` 分支（或在该页面用「导入仓库」选择 GitHub 仓库）；
+4. 在创空间「设置 → 环境变量」里添加 `DEEPSEEK_API_KEY`（保存为 secret）；
+   可选添加 `REVIEW_GIT_MIRROR`（例如 `https://ghfast.top/`），云端访问 GitHub 慢时用来加速克隆；
+5. 点「上线 / 部署」，等状态变成「运行中」后打开
+   `https://www.modelscope.cn/studios/<用户名>/<空间名>`，访问 `/api/health` 确认分析器与模型正常。
+
+本地 Docker 验证：
+
+```bash
+docker build -t code-review-agent .
+docker run -p 7860:7860 -e DEEPSEEK_API_KEY=你的key code-review-agent
+```
 
 ## 配置项
 
@@ -122,6 +133,7 @@ docker run -p 8000:8000 -e DEEPSEEK_API_KEY=你的key code-review-agent
 | `REVIEW_MAX_LLM_CALLS` | 40 | 单任务 LLM 调用上限 |
 | `REVIEW_RATE_LIMIT` | 10 | 单 IP 在窗口内的请求上限 |
 | `REVIEW_MAX_PENDING_JOBS` | 8 | 同时排队/运行的任务上限 |
+| `REVIEW_GIT_MIRROR` | 空 | 克隆仓库时给 GitHub URL 加前缀（如 `https://ghfast.top/`），云端访问慢时使用 |
 
 ## 已知限制
 
