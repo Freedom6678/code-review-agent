@@ -26,6 +26,16 @@ export async function createReview(repoUrl: string): Promise<JobCreated> {
   return parse<JobCreated>(res);
 }
 
+export async function uploadReview(files: File[]): Promise<JobCreated> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file);
+  const res = await fetch("/api/review/upload", {
+    method: "POST",
+    body: form,
+  });
+  return parse<JobCreated>(res);
+}
+
 export async function getReview(jobId: string): Promise<JobState> {
   const res = await fetch(`/api/review/${jobId}`);
   return parse<JobState>(res);

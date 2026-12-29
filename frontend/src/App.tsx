@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { createReview, getReview } from "./api";
+import { createReview, getReview, uploadReview } from "./api";
 import type { FindingRow, JobState, Verdict } from "./types";
 
 const VERDICT_CLASS: Record<string, string> = {
@@ -23,6 +23,7 @@ const EXAMPLES = [
 ];
 
 type Filter = Verdict | "全部";
+type Mode = "repo" | "upload";
 
 function verdictOf(row: FindingRow): Verdict {
   if (row.verdict === "真" || row.verdict === "假" || row.verdict === "不确定") {
@@ -32,7 +33,10 @@ function verdictOf(row: FindingRow): Verdict {
 }
 
 export default function App() {
+  const [mode, setMode] = useState<Mode>("repo");
   const [repoUrl, setRepoUrl] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [inputKey, setInputKey] = useState(0);
   const [job, setJob] = useState<JobState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -55,15 +59,19 @@ export default function App() {
 
   async function submit(event?: React.FormEvent) {
     event?.preventDefault();
-    const url = repoUrl.trim();
-    if (!url || submitting) return;
+    if (submitting) return;
+    if (mode === "repo" && !repoUrl.trim()) return;
+    if (mode === "upload" && files.length === 0) return;
     setError(null);
     setJob(null);
     setExpanded(new Set());
     setFilter("全部");
     setSubmitting(true);
     try {
-      const created = await createReview(url);
+      const created =
+        mode === "repo"
+          ? await createReview(repoUrl.trim())
+          : await uploadReview(files);
       const state = await getReview(created.job_id);
       setJob(state);
     } catch (err) {
@@ -71,6 +79,21 @@ export default function App() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function switchMode(next: Mode) {
+    if (submitting || running) return;
+    setMode(next);
+    setError(null);
+  }
+
+  function pickFiles(list: FileList | null) {
+    setFiles(Array.from(list ?? []));
+  }
+
+  function clearFiles() {
+    setFiles([]);
+    setInputKey((k) => k + 1);
   }
 
   const result = job?.status === "done" ? job.result : null;
@@ -122,39 +145,100 @@ export default function App() {
       <header className="hero">
         <h1>Code Review Agent</h1>
         <p>
-          输入一个 GitHub 仓库地址：静态分析器找出候选告警，LLM 逐条判断「该不该看」，
-          输出带理由和修复建议的审查报告。
+          输入 GitHub 仓库地址，或上传 .py 文件：静态分析器找出候选告警，LLM
+          逐条判断「该不该看」，输出带理由、修复建议与源码上下文的审查报告。
         </p>
       </header>
 
-      <form className="search" onSubmit={submit}>
-        <input
-          value={repoUrl}
-          onChange={(e) => setRepoUrl(e.target.value)}
-          placeholder="https://github.com/owner/repo"
-          spellCheck={false}
-          autoComplete="off"
+      <div className="tabs">
+        <button
+          type="button"
+          className={`tab ${mode === "repo" ? "active" : ""}`}
+          onClick={() => switchMode("repo")}
           disabled={submitting || running}
-        />
-        <button type="submit" disabled={submitting || running || !repoUrl.trim()}>
-          {submitting ? "提交中…" : running ? "审查中…" : "开始审查"}
+        >
+          GitHub 仓库
         </button>
-      </form>
-
-      <div className="examples">
-        <span>试试：</span>
-        {EXAMPLES.map((ex) => (
-          <button
-            key={ex}
-            type="button"
-            className="example"
-            disabled={submitting || running}
-            onClick={() => setRepoUrl(ex)}
-          >
-            {ex.replace("https://github.com/", "")}
-          </button>
-        ))}
+        <button
+          type="button"
+          className={`tab ${mode === "upload" ? "active" : ""}`}
+          onClick={() => switchMode("upload")}
+          disabled={submitting || running}
+        >
+          上传 .py 文件
+        </button>
       </div>
+
+      {mode === "repo" ? (
+        <>
+          <form className="search" onSubmit={submit}>
+            <input
+              value={repoUrl}
+              onChange={(e) => setRepoUrl(e.target.value)}
+              placeholder="https://github.com/owner/repo"
+              spellCheck={false}
+              autoComplete="off"
+              disabled={submitting || running}
+            />
+            <button type="submit" disabled={submitting || running || !repoUrl.trim()}>
+              {submitting ? "提交中…" : running ? "审查中…" : "开始审查"}
+            </button>
+          </form>
+
+          <div className="examples">
+            <span>试试：</span>
+            {EXAMPLES.map((ex) => (
+              <button
+                key={ex}
+                type="button"
+                className="example"
+                disabled={submitting || running}
+                onClick={() => setRepoUrl(ex)}
+              >
+                {ex.replace("https://github.com/", "")}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <form className="search upload" onSubmit={submit}>
+          <label className="file-pick">
+            <input
+              key={inputKey}
+              type="file"
+              accept=".py"
+              multiple
+              disabled={submitting || running}
+              onChange={(e) => pickFiles(e.target.files)}
+            />
+            <span>
+              {files.length
+                ? `已选 ${files.length} 个文件`
+                : "选择 .py 文件（可多选，最多 40 个 / 2 MB）"}
+            </span>
+          </label>
+          {files.length > 0 && (
+            <div className="file-list">
+              {files.map((f) => (
+                <span key={f.name} className="file-chip">
+                  {f.name}
+                </span>
+              ))}
+              <button
+                type="button"
+                className="file-clear"
+                onClick={clearFiles}
+                disabled={submitting || running}
+              >
+                清空
+              </button>
+            </div>
+          )}
+          <button type="submit" disabled={submitting || running || files.length === 0}>
+            {submitting ? "提交中…" : running ? "审查中…" : "开始审查"}
+          </button>
+        </form>
+      )}
 
       {error && <div className="banner error">{error}</div>}
 
@@ -276,6 +360,28 @@ export default function App() {
                   <div className="finding-msg">{row.message}</div>
                   {open && (
                     <div className="finding-body">
+                      {row.snippet && row.snippet.lines.length > 0 && (
+                        <div className="snippet">
+                          <div className="snippet-head">
+                            <span>源码上下文</span>
+                            <span className="snippet-range">
+                              第 {row.snippet.start}–{row.snippet.end} 行 / 共{" "}
+                              {row.snippet.total} 行
+                            </span>
+                          </div>
+                          <pre className="code">
+                            {row.snippet.lines.map((ln) => (
+                              <span
+                                key={ln.n}
+                                className={`code-line ${ln.alert ? "alert" : ""}`}
+                              >
+                                <span className="code-no">{ln.n}</span>
+                                <span className="code-text">{ln.text || " "}</span>
+                              </span>
+                            ))}
+                          </pre>
+                        </div>
+                      )}
                       <p>
                         <b>判断理由</b>
                         {row.reason || "（无）"}
@@ -308,7 +414,7 @@ export default function App() {
         <section className="how">
           <h2>它做了什么</h2>
           <ol>
-            <li>浅克隆仓库，只保留 Python 文件，并限制文件数、体积与超时。</li>
+            <li>浅克隆仓库或接收上传的 .py 文件，只保留 Python 文件，并限制文件数、体积与超时。</li>
             <li>ruff / bandit / pylint / semgrep 四个静态分析器并行跑出候选告警。</li>
             <li>跨工具去重，再把同一文件的告警合并成一次 LLM 请求。</li>
             <li>模型输出「真 / 假 / 不确定」以及理由和修复建议，结果可导出 JSON。</li>

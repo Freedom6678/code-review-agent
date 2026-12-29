@@ -112,6 +112,32 @@ def _collect_files(root: Path, settings: Settings) -> tuple[list[str], bool]:
     return kept, truncated
 
 
+SNIPPET_RADIUS = 12
+
+
+def _snippet(root: Path, rel_file: str, line: int) -> dict:
+    """截取告警行前后 SNIPPET_RADIUS 行源码，给前端展示用。"""
+    path = root / rel_file
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {"start": 0, "end": 0, "total": 0, "lines": []}
+    if not lines:
+        return {"start": 0, "end": 0, "total": 0, "lines": []}
+    anchor = min(max(line, 1), len(lines))
+    start = max(1, anchor - SNIPPET_RADIUS)
+    end = min(len(lines), anchor + SNIPPET_RADIUS)
+    return {
+        "start": start,
+        "end": end,
+        "total": len(lines),
+        "lines": [
+            {"n": n, "text": lines[n - 1], "alert": n == line}
+            for n in range(start, end + 1)
+        ],
+    }
+
+
 def _row(finding: Finding) -> dict:
     return {
         "file": finding.file,
@@ -237,9 +263,75 @@ def _triage(
     return entries, stats
 
 
+def _review_tree(
+    repo_dir: Path,
+    *,
+    label: str,
+    commit: str,
+    settings: Settings,
+    progress: Progress,
+) -> dict:
+    """对已经落到本地目录的源码跑完整流水线（克隆/上传共用）。"""
+    started = time.perf_counter()
+    if _tree_bytes(repo_dir) > settings.max_repo_bytes:
+        limit_mb = settings.max_repo_bytes // 1_000_000
+        raise ReviewError(f"仓库太大（上限 {limit_mb} MB）")
+
+    progress("收集 Python 文件", 20)
+    files, truncated = _collect_files(repo_dir, settings)
+    if not files:
+        raise ReviewError("没有找到可扫描的 .py 文件")
+
+    progress(f"运行静态分析器（{len(files)} 个文件）", 30)
+    analyzers = [a for a in discover() if a.available()]
+    if not analyzers:
+        raise ReviewError("服务器上没有可用的分析器")
+    result = run_all(analyzers, repo_dir)
+
+    keep = set(files)
+    findings = [f for f in result.findings if f.file in keep]
+    findings, dedupe_stats = dedupe(findings)
+    truncated_findings = len(findings) > settings.max_findings
+    if truncated_findings:
+        findings = findings[: settings.max_findings]
+
+    progress("LLM 判断告警真假", 55)
+    entries, triage_stats = _triage(findings, repo_dir, settings)
+    progress("整理结果", 95)
+
+    for entry in entries:
+        entry["snippet"] = _snippet(repo_dir, entry["file"], entry["line"])
+
+    verdict_counts = {"真": 0, "假": 0, "不确定": 0, "未判定": 0}
+    for entry in entries:
+        verdict_counts[entry["verdict"]] = (
+            verdict_counts.get(entry["verdict"], 0) + 1
+        )
+
+    return {
+        "repo": {
+            "url": label,
+            "commit": commit,
+            "files_scanned": len(files),
+            "truncated_files": truncated,
+            "truncated_findings": truncated_findings,
+        },
+        "summary": {
+            **dedupe_stats,
+            "triaged": len(entries),
+            "verdicts": verdict_counts,
+            "kept": verdict_counts["真"],
+            **triage_stats,
+            "elapsed_s": round(time.perf_counter() - started, 2),
+            "analyzers": sorted({s.tool for s in result.stats if not s.error}),
+            "analyzer_errors": {s.tool: s.error for s in result.stats if s.error},
+        },
+        "findings": entries,
+    }
+
+
 def review_repo(repo_url: str, progress: Progress) -> dict:
     settings = get_settings()
-    started = time.perf_counter()
     kind, target = _resolve_target(repo_url, settings)
     repo_dir: Path | None = None
     cleanup = False
@@ -254,61 +346,30 @@ def review_repo(repo_url: str, progress: Progress) -> dict:
         else:
             repo_dir = Path(target)
             label = repo_dir.name
-
-        if _tree_bytes(repo_dir) > settings.max_repo_bytes:
-            limit_mb = settings.max_repo_bytes // 1_000_000
-            raise ReviewError(f"仓库太大（上限 {limit_mb} MB）")
-
-        progress("收集 Python 文件", 20)
-        files, truncated = _collect_files(repo_dir, settings)
-        if not files:
-            raise ReviewError("仓库里没有找到可扫描的 .py 文件")
-
-        progress(f"运行静态分析器（{len(files)} 个文件）", 30)
-        analyzers = [a for a in discover() if a.available()]
-        if not analyzers:
-            raise ReviewError("服务器上没有可用的分析器")
-        result = run_all(analyzers, repo_dir)
-
-        keep = set(files)
-        findings = [f for f in result.findings if f.file in keep]
-        findings, dedupe_stats = dedupe(findings)
-        truncated_findings = len(findings) > settings.max_findings
-        if truncated_findings:
-            findings = findings[: settings.max_findings]
-
-        progress("LLM 判断告警真假", 55)
-        entries, triage_stats = _triage(findings, repo_dir, settings)
-        progress("整理结果", 95)
-
-        verdict_counts = {"真": 0, "假": 0, "不确定": 0, "未判定": 0}
-        for entry in entries:
-            verdict_counts[entry["verdict"]] = (
-                verdict_counts.get(entry["verdict"], 0) + 1
-            )
-
-        return {
-            "repo": {
-                "url": label,
-                "commit": commit,
-                "files_scanned": len(files),
-                "truncated_files": truncated,
-                "truncated_findings": truncated_findings,
-            },
-            "summary": {
-                **dedupe_stats,
-                "triaged": len(entries),
-                "verdicts": verdict_counts,
-                "kept": verdict_counts["真"],
-                **triage_stats,
-                "elapsed_s": round(time.perf_counter() - started, 2),
-                "analyzers": sorted({s.tool for s in result.stats if not s.error}),
-                "analyzer_errors": {
-                    s.tool: s.error for s in result.stats if s.error
-                },
-            },
-            "findings": entries,
-        }
+        return _review_tree(
+            repo_dir, label=label, commit=commit, settings=settings, progress=progress
+        )
     finally:
         if cleanup and repo_dir is not None:
             shutil.rmtree(repo_dir, ignore_errors=True)
+
+
+def review_upload(files: list[tuple[str, bytes]], progress: Progress) -> dict:
+    """审查用户上传的 .py 文件：写入临时目录，复用同一条流水线。"""
+    settings = get_settings()
+    if not files:
+        raise ReviewError("请至少上传一个 .py 文件")
+    tmp = Path(tempfile.mkdtemp(prefix="cra-up-"))
+    try:
+        progress("保存上传文件", 6)
+        for name, data in files:
+            safe = Path(name).name
+            if not safe.lower().endswith(".py"):
+                raise ReviewError(f"只支持 .py 文件：{name}")
+            (tmp / safe).write_bytes(data)
+        label = f"上传文件（{len(files)} 个 .py）"
+        return _review_tree(
+            tmp, label=label, commit="", settings=settings, progress=progress
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)

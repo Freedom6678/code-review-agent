@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.analyzers.registry import discover
 from app.api.jobs import JobStore, RateLimiter
-from app.api.reviewer import ReviewError, review_repo
+from app.api.reviewer import ReviewError, review_repo, review_upload
 from app.api.schemas import Health, JobCreated, ReviewRequest
 from app.api.settings import PROJECT_ROOT, Settings, get_settings
 
@@ -39,14 +40,22 @@ app.add_middleware(
 )
 
 
-def _run_job(job_id: str, repo_url: str) -> None:
+def _run_job(
+    job_id: str,
+    *,
+    repo_url: str | None = None,
+    uploads: list[tuple[str, bytes]] | None = None,
+) -> None:
     store.update(job_id, status="running", stage="准备中", progress=2)
 
     def progress(stage: str, pct: int) -> None:
         store.update(job_id, stage=stage, progress=pct)
 
     try:
-        result = review_repo(repo_url, progress)
+        if uploads is not None:
+            result = review_upload(uploads, progress)
+        else:
+            result = review_repo(repo_url or "", progress)
     except ReviewError as exc:
         store.fail(job_id, str(exc))
     except Exception as exc:
@@ -74,7 +83,59 @@ def create_review(body: ReviewRequest, request: Request) -> JobCreated:
             detail="当前任务较多，请稍后再试",
         )
     job = store.create()
-    executor.submit(_run_job, job.id, body.repo_url)
+    executor.submit(_run_job, job.id, repo_url=body.repo_url)
+    return JobCreated(job_id=job.id)
+
+
+@app.post(
+    "/api/review/upload",
+    response_model=JobCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_upload_review(
+    request: Request,
+    files: Annotated[list[UploadFile], File(description="要审查的 .py 文件")],
+) -> JobCreated:
+    client_ip = request.client.host if request.client else "unknown"
+    if not limiter.allow(client_ip):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="请求太频繁，请稍后再试",
+        )
+    if store.active_count() >= settings.max_pending_jobs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="当前任务较多，请稍后再试",
+        )
+    if not files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="请至少上传一个 .py 文件"
+        )
+    if len(files) > settings.max_files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"最多上传 {settings.max_files} 个文件",
+        )
+    uploads: list[tuple[str, bytes]] = []
+    total = 0
+    for item in files:
+        name = item.filename or "upload.py"
+        if not name.lower().endswith(".py"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"只支持 .py 文件：{name}",
+            )
+        data = await item.read()
+        total += len(data)
+        if total > settings.max_bytes:
+            limit_mb = max(1, settings.max_bytes // 1_000_000)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"文件总大小超过上限（{limit_mb} MB）",
+            )
+        uploads.append((name, data))
+    job = store.create()
+    executor.submit(_run_job, job.id, uploads=uploads)
     return JobCreated(job_id=job.id)
 
 

@@ -33,6 +33,19 @@ export interface ReviewSummary {
   analyzer_errors: Record<string, string>;
 }
 
+export interface SnippetLine {
+  n: number;
+  text: string;
+  alert: boolean;
+}
+
+export interface Snippet {
+  start: number;
+  end: number;
+  total: number;
+  lines: SnippetLine[];
+}
+
 export interface FindingRow {
   id: string;
   file: string;
@@ -49,6 +62,7 @@ export interface FindingRow {
   fix: string;
   source: string;
   batch_size: number;
+  snippet: Snippet;
 }
 
 export interface ReviewResult {

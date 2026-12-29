@@ -3,7 +3,7 @@
 把 ruff / bandit / pylint / semgrep 跑出来的告警，用 LLM 逐条判断「这条到底该不该看」，
 输出带理由与修复建议的审查报告。
 
-> 在线演示：<https://www.modelscope.cn/studios/freedom6678/code-review-agent>（输入一个 GitHub 仓库地址即可，30–90 秒出结果）
+> 在线演示：<https://www.modelscope.cn/studios/freedom6678/code-review-agent>（输入 GitHub 仓库地址，或直接上传 .py 文件，30–90 秒出结果）
 
 ## 为什么做这个
 
@@ -17,7 +17,10 @@
 2. 跨工具去重（同一行、同一问题只留一条）；
 3. 把同一文件的告警合并成**一次** LLM 请求；
 4. 模型输出「真 / 假 / 不确定」+ 理由 + 修复建议；
-5. 只有「真」的告警会保留下来。
+5. 每条结果都附带**告警行前后 12 行源码上下文**（告警行高亮），无论真假都可展开核对；
+6. 只有「真」的告警会保留下来。
+
+输入方式两种：GitHub 仓库 URL（浅克隆），或直接上传若干 `.py` 文件（最多 40 个 / 2 MB，落临时目录后走同一条流水线）。
 
 ## 关键结果（120 条人工标注）
 
@@ -41,8 +44,9 @@
 ## 架构
 
 ```
-GitHub 仓库 URL
-      │  git clone --depth 1（体积/文件数/超时限制）
+GitHub 仓库 URL ──► git clone --depth 1
+上传 .py 文件    ──► 写临时目录
+      │（体积/文件数/超时限制）
       ▼
 收集 .py 文件（iter_py_files）
       ▼
@@ -53,7 +57,7 @@ ruff / bandit / pylint / semgrep 并行扫描（线程池）
 同文件告警合并 ──► 一次 LLM 请求（deepseek-flash）
       │              输出 真/假/不确定 + 理由 + 修复建议
       ▼
-FastAPI 任务（后台线程 + 进度）──► 前端轮询 ──► 报告页 / JSON 导出
+每条结果附 ±12 行源码上下文 ──► FastAPI 任务 ──► 前端报告页 / JSON 导出
 ```
 
 ## 目录结构
