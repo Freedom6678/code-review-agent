@@ -1,0 +1,112 @@
+"""FastAPI 入口。
+
+本地启动：
+    uvicorn app.api.main:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+import logging
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.analyzers.registry import discover
+from app.api.jobs import JobStore, RateLimiter
+from app.api.reviewer import ReviewError, review_repo
+from app.api.schemas import Health, JobCreated, ReviewRequest
+from app.api.settings import PROJECT_ROOT, Settings, get_settings
+
+logger = logging.getLogger("app.api")
+
+settings: Settings = get_settings()
+store = JobStore()
+limiter = RateLimiter(settings.rate_limit, settings.rate_window_s)
+executor = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="review"
+)
+
+app = FastAPI(title="Code Review Agent", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _run_job(job_id: str, repo_url: str) -> None:
+    store.update(job_id, status="running", stage="准备中", progress=2)
+
+    def progress(stage: str, pct: int) -> None:
+        store.update(job_id, stage=stage, progress=pct)
+
+    try:
+        result = review_repo(repo_url, progress)
+    except ReviewError as exc:
+        store.fail(job_id, str(exc))
+    except Exception as exc:
+        logger.exception("review job failed")
+        store.fail(job_id, f"服务内部错误：{exc}")
+    else:
+        store.finish(job_id, result)
+
+
+@app.post(
+    "/api/review",
+    response_model=JobCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def create_review(body: ReviewRequest, request: Request) -> JobCreated:
+    client_ip = request.client.host if request.client else "unknown"
+    if not limiter.allow(client_ip):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="请求太频繁，请稍后再试",
+        )
+    if store.active_count() >= settings.max_pending_jobs:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="当前任务较多，请稍后再试",
+        )
+    job = store.create()
+    executor.submit(_run_job, job.id, body.repo_url)
+    return JobCreated(job_id=job.id)
+
+
+@app.get("/api/review/{job_id}")
+def get_review(job_id: str) -> JSONResponse:
+    job = store.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在或已过期"
+        )
+    return JSONResponse(job.to_dict())
+
+
+@app.get("/api/health", response_model=Health)
+def health() -> Health:
+    return Health(
+        status="ok",
+        model=settings.model,
+        analyzers=[a.name for a in discover() if a.available()],
+        limits={
+            "max_files": settings.max_files,
+            "max_llm_calls": settings.max_llm_calls,
+            "rate_limit": settings.rate_limit,
+        },
+    )
+
+
+_dist = PROJECT_ROOT / "frontend" / "dist"
+if _dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(_dist), html=True), name="web")
+else:
+
+    @app.get("/")
+    def index() -> dict:
+        return {"message": "前端还没构建：cd frontend && npm install && npm run build"}
