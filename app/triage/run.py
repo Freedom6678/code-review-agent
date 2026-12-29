@@ -24,12 +24,14 @@ import json
 import os
 import sys
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from app.triage.batch import triage_batch
 from app.triage.cache import ResponseCache
 from app.triage.client import (
     CallBudget,
@@ -135,6 +137,8 @@ class Outcome:
     res: TriageResult | None = None
     prefiltered: bool = False
     error: str | None = None
+    batch_size: int = 1
+    call_owner: bool = True
 
 
 @dataclass
@@ -203,6 +207,8 @@ def report(outcome: Outcome, trial: Trial) -> None:
     elif res.cache_hit:
         trial.cache_hits += 1
         tag = "  [缓存命中]"
+    elif outcome.batch_size > 1 and not outcome.call_owner:
+        tag = f"  [同批 {outcome.batch_size} 条中的一条]"
     print(f"  期望 {expected_text(label, note)}  模型 {got}  {flag}{tag}")
     print(f"  理由：{d.reason}")
     if d.fix:
@@ -233,6 +239,10 @@ def report(outcome: Outcome, trial: Trial) -> None:
             "completion_tokens": res.completion_tokens,
             "prefiltered": outcome.prefiltered,
             "cache_hit": res.cache_hit,
+            "batch_size": outcome.batch_size,
+            "llm_call": (
+                not outcome.prefiltered and not res.cache_hit and outcome.call_owner
+            ),
         }
     )
 
@@ -289,6 +299,82 @@ def write_jsonl(path: Path, results: list[dict]) -> None:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
+def run_batch(
+    runner: Runner,
+    chosen: list[tuple[int, dict]],
+    workers: int,
+) -> list[Outcome]:
+    """按文件分组建批：一个文件一次请求，返回按原顺序排列的 Outcome。"""
+    by_idx: dict[int, Outcome] = {}
+    groups: dict[str, list[tuple[int, dict]]] = defaultdict(list)
+    for idx, row in chosen:
+        if runner.use_prefilter and should_prefilter(row["tool"], row["rule"]):
+            res = TriageResult(
+                decision=make_prefilter_decision(row["tool"], row["rule"]),
+                model="prefilter",
+                latency_s=0.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+            by_idx[idx] = Outcome(idx=idx, row=row, res=res, prefiltered=True)
+        else:
+            groups[row["file"]].append((idx, row))
+
+    def run_group(file: str, members: list[tuple[int, dict]]) -> list[Outcome]:
+        alerts = [
+            {
+                "index": pos,
+                "tool": row["tool"],
+                "rule": row["rule"],
+                "line": row["line"],
+                "message": row["message"],
+            }
+            for pos, (_, row) in enumerate(members)
+        ]
+        size = len(members)
+        try:
+            decisions, meta = triage_batch(
+                runner.client,
+                root=runner.root,
+                file=file,
+                alerts=alerts,
+                radius=runner.radius,
+                cache=runner.cache,
+            )
+        except (RuntimeError, FileNotFoundError) as e:
+            return [
+                Outcome(idx=idx, row=row, error=str(e), batch_size=size)
+                for idx, row in members
+            ]
+        out: list[Outcome] = []
+        for pos, (idx, row) in enumerate(members):
+            owner = pos == 0
+            res = TriageResult(
+                decision=decisions[pos],
+                model=meta.model,
+                latency_s=meta.latency_s if owner else 0.0,
+                prompt_tokens=meta.prompt_tokens if owner else 0,
+                completion_tokens=meta.completion_tokens if owner else 0,
+                cache_hit=meta.cache_hit,
+            )
+            out.append(
+                Outcome(
+                    idx=idx, row=row, res=res,
+                    batch_size=size, call_owner=owner,
+                )
+            )
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(run_group, f, ms) for f, ms in groups.items()
+        ]
+        for fut in futures:
+            for o in fut.result():
+                by_idx[o.idx] = o
+    return [by_idx[idx] for idx, _ in chosen]
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="对评测样本跑 LLM triage")
     parser.add_argument("--labels", default="eval/labels.csv")
@@ -317,6 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-prefilter",
         action="store_true",
         help="关闭规则预过滤，全部都调 LLM",
+    )
+    parser.add_argument(
+        "--batch-by-file",
+        action="store_true",
+        help="同一个文件的多条告警合并成一次请求（按文件批处理）",
     )
     parser.add_argument(
         "--split",
@@ -390,10 +481,14 @@ def main(argv: list[str] | None = None) -> int:
             cache=cache,
             use_prefilter=not args.no_prefilter,
         )
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(runner.run, idx, row) for idx, row in chosen]
-            for fut in futures:
-                report(fut.result(), trial)
+        if args.batch_by_file:
+            for outcome in run_batch(runner, chosen, args.workers):
+                report(outcome, trial)
+        else:
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                futures = [pool.submit(runner.run, idx, row) for idx, row in chosen]
+                for fut in futures:
+                    report(fut.result(), trial)
     trial.wall_s = time.perf_counter() - t0
     trial.calls = budget.used
 
