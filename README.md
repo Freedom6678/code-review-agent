@@ -3,7 +3,7 @@
 把 ruff / bandit / pylint / semgrep 跑出来的告警，用 LLM 逐条判断「这条到底该不该看」，
 输出带理由与修复建议的审查报告。
 
-> 在线演示：部署后补链接（输入一个 GitHub 仓库地址即可，30–90 秒出结果）
+> 在线演示：<https://code-review-agent-xx3v.onrender.com>（输入一个 GitHub 仓库地址即可，30–90 秒出结果；Render 免费实例 15 分钟无请求会休眠，首次打开需等约 1 分钟冷启动）
 
 ## 为什么做这个
 
@@ -106,6 +106,10 @@ docker run -p 8000:8000 -e DEEPSEEK_API_KEY=你的key code-review-agent
 2. Render → New → Blueprint，选择本仓库（自动读取 `render.yaml`）；
 3. 在环境变量里填 `DEEPSEEK_API_KEY`（`sync: false`，不要写进仓库）；
 4. 部署完成后访问 `/api/health` 确认分析器与模型正常。
+
+线上冒烟（2026-12）：服务已部署在 Render 免费实例，提交 `https://github.com/psf/requests`
+可完成 克隆 → 四工具分析 → LLM triage → 返回结果 全流程；免费实例 15 分钟无请求会休眠，
+首次请求需等约 1 分钟冷启动。
 
 ## 配置项
 
